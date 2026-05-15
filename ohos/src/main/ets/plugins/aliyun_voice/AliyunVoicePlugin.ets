@@ -137,14 +137,26 @@ export default class AliyunVoicePlugin implements FlutterPlugin, AbilityAware, M
       }
       const ttsArgKeys = ['appKey', 'token', 'text', 'voice', 'sampleRate', 'speed', 'volume'];
       const args = this.extractArgs(call, ttsArgKeys);
-      const ret = this.ttsHandler?.handleMethodCall(call.method, args);
-      if (ret === null || ret === undefined) {
-        result.notImplemented();
-      } else if (ret instanceof Object && isErrorResult(ret)) {
-        const err = ret as Record<string, Object>;
-        result.error(err['error'] as string, err['message'] as string, null);
+
+      if (call.method === 'tts_start') {
+        this.ttsHandler!.handleStartAsync(args).then((ret: Object) => {
+          if (ret instanceof Object && isErrorResult(ret)) {
+            const err = ret as Record<string, Object>;
+            result.error(err['error'] as string, err['message'] as string, null);
+          } else {
+            result.success(ret);
+          }
+        });
       } else {
-        result.success(ret);
+        const ret = this.ttsHandler?.handleMethodCall(call.method, args);
+        if (ret === null || ret === undefined) {
+          result.notImplemented();
+        } else if (ret instanceof Object && isErrorResult(ret)) {
+          const err = ret as Record<string, Object>;
+          result.error(err['error'] as string, err['message'] as string, null);
+        } else {
+          result.success(ret);
+        }
       }
     } else {
       result.notImplemented();

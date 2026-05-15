@@ -69,6 +69,7 @@ export class AudioRendererWrapper {
   private callback: IAudioRendererCallback;
   private finishSend: boolean = false;
   private pendingStart: boolean = false;
+  private state: audio.AudioState = audio.AudioState.STATE_NEW;
 
   constructor(callback: IAudioRendererCallback) {
     this.callback = callback;
@@ -100,6 +101,7 @@ export class AudioRendererWrapper {
           return this.callback.onPlayerData(buffer);
         });
         this.renderer.on('stateChange', (state: audio.AudioState) => {
+          this.state = state;
           this.callback.onStateChanged(state);
         });
         if (this.pendingStart) {
@@ -136,6 +138,37 @@ export class AudioRendererWrapper {
     this.pendingStart = false;
     this.renderer?.release();
     this.renderer = undefined;
+  }
+
+  async waitAndRelease(): Promise<void> {
+    if (!this.renderer) {
+      return;
+    }
+    const isPlaying = this.state === audio.AudioState.STATE_RUNNING ||
+      this.state === audio.AudioState.STATE_PAUSED;
+    if (isPlaying && this.finishSend) {
+      await this.waitForState(audio.AudioState.STATE_STOPPED, 3000);
+    }
+    this.release();
+  }
+
+  private waitForState(targetState: audio.AudioState, timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.state === targetState || !this.renderer) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        resolve();
+      }, timeoutMs);
+      const handler = (state: audio.AudioState) => {
+        if (state === targetState) {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      this.renderer?.on('stateChange', handler);
+    });
   }
 
   setFinishSend(finish: boolean) {

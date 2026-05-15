@@ -7,8 +7,8 @@ import 'package:permission_handler/permission_handler.dart';
 
 // TODO: Replace with your Aliyun appKey and token
 // Obtain from https://nls-portal.console.aliyun.com/
-const _appKey = '';
-const _token = '';
+const _appKey = '9KeF4Rz34l0Fej79';
+const _token = '2dce3cd31ce24e1d958ee33d9eb7822d';
 
 void main() => runApp(const _App());
 

@@ -24,8 +24,6 @@ export class NuiTtsHandler implements NuiTtsSdkListener, IAudioRendererCallback 
     switch (method) {
       case 'tts_initialize':
         return this.handleInitialize(args);
-      case 'tts_start':
-        return this.handleStart(args);
       case 'tts_cancel':
         return this.handleCancel();
       case 'tts_pause':
@@ -68,7 +66,7 @@ export class NuiTtsHandler implements NuiTtsSdkListener, IAudioRendererCallback 
     }
   }
 
-  private handleStart(args: Record<string, Object>): Object {
+  async handleStartAsync(args: Record<string, Object>): Promise<Object> {
     if (!this.initialized || !this.nuiTts) {
       return createError('NOT_INITIALIZED', 'TTS not initialized');
     }
@@ -82,6 +80,7 @@ export class NuiTtsHandler implements NuiTtsSdkListener, IAudioRendererCallback 
       return createError('INVALID_PARAMS', 'text is required');
     }
 
+    await this.audioRenderer.waitAndRelease();
     this.audioQueue.clear();
     this.audioRenderer = new AudioRendererWrapper(this);
     this.audioRenderer.create(sampleRate);

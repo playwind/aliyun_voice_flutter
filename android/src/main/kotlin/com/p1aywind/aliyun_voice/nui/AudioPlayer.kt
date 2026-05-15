@@ -102,6 +102,14 @@ class AudioPlayer {
         finishSending = finish
     }
 
+    fun waitAndRelease() {
+        if (playThread == null || !playThread!!.isAlive) return
+        try {
+            playThread!!.join(3000)
+        } catch (_: InterruptedException) {}
+        release()
+    }
+
     fun release() {
         isPlaying = false
         finishSending = true
