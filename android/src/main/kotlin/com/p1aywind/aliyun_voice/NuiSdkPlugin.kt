@@ -10,7 +10,6 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -41,7 +40,6 @@ class NuiSdkPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private var context: Context? = null
     private var asrWrapper: NativeNuiWrapper? = null
     private var ttsWrapper: NativeTtsWrapper? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -75,7 +73,6 @@ class NuiSdkPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        scope.cancel()
         asrMethodChannel?.setMethodCallHandler(null)
         asrEventChannel?.setStreamHandler(null)
         ttsMethodChannel?.setMethodCallHandler(null)
@@ -125,11 +122,9 @@ class NuiSdkPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             sendEvent(asrEventSink, type, data)
         }
 
-        Thread {
-            val ret = asrWrapper?.initialize(appKey, token, deviceId) ?: -1
-            if (ret == 0) result.success(true)
-            else result.error("ASR_INIT_FAILED", "initialize returned $ret", null)
-        }.start()
+        val ret = asrWrapper?.initialize(appKey, token, deviceId) ?: -1
+        if (ret == 0) result.success(true)
+        else result.error("ASR_INIT_FAILED", "initialize returned $ret", null)
     }
 
     private fun handleAsrStart(call: MethodCall, result: MethodChannel.Result) {
@@ -178,11 +173,9 @@ class NuiSdkPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             sendEvent(ttsEventSink, type, data)
         }
 
-        Thread {
-            val ret = ttsWrapper?.initialize(appKey, token, deviceId) ?: -1
-            if (ret == 0) result.success(true)
-            else result.error("TTS_INIT_FAILED", "tts_initialize returned $ret", null)
-        }.start()
+        val ret = ttsWrapper?.initialize(appKey, token, deviceId) ?: -1
+        if (ret == 0) result.success(true)
+        else result.error("TTS_INIT_FAILED", "tts_initialize returned $ret", null)
     }
 
     private fun handleTtsStart(call: MethodCall, result: MethodChannel.Result) {
@@ -198,10 +191,8 @@ class NuiSdkPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
 
-        scope.launch {
-            val ret = w.startTts(text, voice, sampleRate, speed, volume)
-            if (ret == 0) result.success(true) else result.error("TTS_START_FAILED", "startTts returned $ret", null)
-        }
+        val ret = w.startTts(text, voice, sampleRate, speed, volume)
+        if (ret == 0) result.success(true) else result.error("TTS_START_FAILED", "startTts returned $ret", null)
     }
 
     private fun handleTtsCancel(result: MethodChannel.Result) {

@@ -4,7 +4,8 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.util.Log
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 class AudioPlayer {
 
@@ -16,10 +17,12 @@ class AudioPlayer {
     private var audioTrack: AudioTrack? = null
     private var isPlaying = false
     private var playThread: Thread? = null
-    private val audioQueue = ConcurrentLinkedQueue<ByteArray>()
+    private val audioQueue = LinkedBlockingQueue<ByteArray>()
     private var finishSending = false
 
     fun create(sampleRate: Int = SAMPLE_RATE): Boolean {
+        if (audioTrack != null) return true;
+
         val bufferSize = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -62,13 +65,15 @@ class AudioPlayer {
             Log.i(TAG, "AudioTrack playing")
 
             while (isPlaying || audioQueue.isNotEmpty()) {
-                val data = audioQueue.poll()
+                val data = if (finishSending) {
+                    audioQueue.poll()
+                } else {
+                    audioQueue.poll(20, TimeUnit.MILLISECONDS)
+                }
                 if (data != null) {
                     audioTrack?.write(data, 0, data.size)
                 } else if (finishSending) {
                     break
-                } else {
-                    Thread.sleep(10)
                 }
             }
 
@@ -115,9 +120,19 @@ class AudioPlayer {
         finishSending = true
         try {
             playThread?.join(1000)
-        } catch (_: InterruptedException) {}
-        audioTrack?.stop()
-        audioTrack?.release()
+        } catch (e: InterruptedException) {
+            Log.w(TAG, "join interrupted: ${e.message}")
+        }
+        try {
+            audioTrack?.stop()
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "stop failed: ${e.message}")
+        }
+        try {
+            audioTrack?.release()
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "release failed: ${e.message}")
+        }
         audioTrack = null
         audioQueue.clear()
         Log.i(TAG, "AudioTrack released")

@@ -9,7 +9,6 @@ import com.alibaba.idst.nui.CommonUtils
 import com.alibaba.idst.nui.Constants
 import com.alibaba.idst.nui.INativeTtsCallback
 import com.alibaba.idst.nui.NativeNui
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -30,7 +29,6 @@ class NativeTtsWrapper(
     private val nui = NativeNui(Constants.ModeType.MODE_TTS)
     private var audioPlayer = AudioPlayer()
     private var initialized = false
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun initialize(appKey: String, token: String, deviceId: String): Int {
         val workPath = CommonUtils.getModelPath(context)
@@ -41,6 +39,7 @@ class NativeTtsWrapper(
 
         val ticket = buildTicket(appKey, token, deviceId, workPath)
         val ret = nui.tts_initialize(this, ticket, Constants.LogLevel.LOG_LEVEL_VERBOSE, true)
+
         if (ret == 0) {
             initialized = true
             Log.i(TAG, "TTS SDK initialized successfully")
@@ -54,24 +53,23 @@ class NativeTtsWrapper(
         return nui.setparamTts(param, value)
     }
 
-    suspend fun startTts(text: String, voice: String, sampleRate: Int, speed: Float, volume: Float): Int =
-        withContext(Dispatchers.IO) {
-            audioPlayer.waitAndRelease()
-            audioPlayer = AudioPlayer()
-            if (!audioPlayer.create(sampleRate)) {
-                return@withContext -1
-            }
-
-            nui.setparamTts("font_name", voice)
-            nui.setparamTts("sample_rate", sampleRate.toString())
-            nui.setparamTts("speed_level", speed.toString())
-            nui.setparamTts("volume", volume.toString())
-
-            val charNum = nui.getUtf8CharsNum(text)
-            nui.setparamTts("tts_version", if (charNum > 300) "1" else "0")
-
-            return@withContext nui.startTts("1", "", text)
+    fun startTts(text: String, voice: String, sampleRate: Int, speed: Float, volume: Float): Int {
+        if (!audioPlayer.create(sampleRate)) {
+            return -1
         }
+
+        audioPlayer.play();
+
+        nui.setparamTts("font_name", voice)
+        nui.setparamTts("sample_rate", sampleRate.toString())
+        nui.setparamTts("speed_level", speed.toString())
+        nui.setparamTts("volume", volume.toString())
+
+        val charNum = nui.getUtf8CharsNum(text)
+        nui.setparamTts("tts_version", if (charNum > 300) "1" else "0")
+
+        return nui.startTts("1", "", text)
+    }
 
     fun cancelTts(): Int = nui.cancelTts("")
 
@@ -86,7 +84,6 @@ class NativeTtsWrapper(
     }
 
     fun release(): Int {
-        scope.cancel()
         audioPlayer.release()
         val ret = nui.tts_release()
         if (ret == 0) {
@@ -101,11 +98,9 @@ class NativeTtsWrapper(
         Log.i(TAG, "onTtsEventCallback: event=$event taskId=$taskId retCode=$retCode")
         when (event) {
             INativeTtsCallback.TtsEvent.TTS_EVENT_START -> {
-                audioPlayer.play()
                 sendEvent("ttsStart", Bundle().apply { putString("taskId", taskId ?: "") })
             }
             INativeTtsCallback.TtsEvent.TTS_EVENT_END -> {
-                audioPlayer.setFinish(true)
                 sendEvent("ttsEnd", Bundle().apply { putString("taskId", taskId ?: "") })
             }
             INativeTtsCallback.TtsEvent.TTS_EVENT_CANCEL -> {
