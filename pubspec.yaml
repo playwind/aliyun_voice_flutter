@@ -3,6 +3,7 @@ description: Flutter plugin for Aliyun NUI SDK — speech recognition (ASR) and 
 version: 0.0.5
 repository: https://github.com/playwind/aliyun_voice_flutter
 issue_tracker: https://github.com/playwind/aliyun_voice_flutter/issues
+publish_to: https://pub.dev
 license: BSD-3-Clause
 topics:
   - speech
