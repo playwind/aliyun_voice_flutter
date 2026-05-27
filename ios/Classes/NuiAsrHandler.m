@@ -40,14 +40,32 @@ static void AudioInputCallback(void *inUserData,
     NuiAudioQueue *recorder = (__bridge NuiAudioQueue *)inUserData;
     if (!recorder.isRecording) return;
 
-    [recorder.audioData appendBytes:inBuffer->mAudioData length:inBuffer->mAudioDataByteSize];
+    @synchronized (recorder) {
+        [recorder.audioData appendBytes:inBuffer->mAudioData length:inBuffer->mAudioDataByteSize];
+    }
 
     AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
 }
 
 - (BOOL)start {
     if (_isRecording) return YES;
-    [_audioData setLength:0];
+    @synchronized (self) {
+        [_audioData setLength:0];
+    }
+
+    NSError *error = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    if (![session setCategory:AVAudioSessionCategoryRecord
+                        mode:AVAudioSessionModeMeasurement
+                     options:AVAudioSessionCategoryOptionDuckOthers
+                       error:&error]) {
+        NSLog(@"NuiAudioQueue: setCategory failed: %@", error);
+        return NO;
+    }
+    if (![session setActive:YES error:&error]) {
+        NSLog(@"NuiAudioQueue: activate session failed: %@", error);
+        return NO;
+    }
 
     AudioStreamBasicDescription format = {0};
     format.mSampleRate = kSampleRate;
@@ -94,7 +112,8 @@ static void AudioInputCallback(void *inUserData,
 
 - (int)readData:(char *)buffer length:(int)len {
     @synchronized (self) {
-        if ((int)_audioData.length >= len) {
+        int available = (int)_audioData.length;
+        if (available >= len) {
             memcpy(buffer, _audioData.bytes, len);
             [_audioData replaceBytesInRange:NSMakeRange(0, len) withBytes:NULL length:0];
             return len;
@@ -121,7 +140,6 @@ static void AudioInputCallback(void *inUserData,
         _eventSink = eventSink;
         _nui = [[NeoNui alloc] init];
         _nui.delegate = self;
-        _audioQueue = [[NuiAudioQueue alloc] init];
         _initialized = NO;
     }
     return self;
@@ -231,6 +249,8 @@ static void AudioInputCallback(void *inUserData,
         result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"ASR not initialized" details:nil]);
         return;
     }
+    [_audioQueue releaseQueue];
+    _audioQueue = nil;
     int ret = [_nui nui_dialog_cancel:NO];
     if (ret == 0) result(@(YES));
     else result([FlutterError errorWithCode:@"ASR_STOP_FAILED"
@@ -243,6 +263,8 @@ static void AudioInputCallback(void *inUserData,
         result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"ASR not initialized" details:nil]);
         return;
     }
+    [_audioQueue releaseQueue];
+    _audioQueue = nil;
     int ret = [_nui nui_dialog_cancel:YES];
     if (ret == 0) result(@(YES));
     else result([FlutterError errorWithCode:@"ASR_CANCEL_FAILED"
@@ -255,6 +277,8 @@ static void AudioInputCallback(void *inUserData,
         result(@(YES));
         return;
     }
+    [_audioQueue releaseQueue];
+    _audioQueue = nil;
     int ret = [_nui nui_release];
     _initialized = NO;
     if (ret == 0) result(@(YES));
@@ -266,17 +290,32 @@ static void AudioInputCallback(void *inUserData,
 #pragma mark - NeoNuiSdkDelegate
 
 -(int) onNuiNeedAudioData:(char *)audioData length:(int)len {
+    if (!_audioQueue) {
+        return 0;
+    }
     return [_audioQueue readData:audioData length:len];
 }
 
 -(void) onNuiAudioStateChanged:(NuiAudioState)state {
     if (state == STATE_OPEN) {
-        [_audioQueue start];
+        if (!_audioQueue) {
+            _audioQueue = [[NuiAudioQueue alloc] init];
+            if (![_audioQueue start]) {
+                NSLog(@"NuiAsrHandler: failed to start audio queue");
+            }
+        }
     } else if (state == STATE_CLOSE) {
         [_audioQueue releaseQueue];
+        _audioQueue = nil;
     } else if (state == STATE_PAUSE) {
         [_audioQueue stop];
     }
+}
+
+- (NSString *)stringFromUtf8:(const char *)cstr {
+    if (!cstr) return @"";
+    NSString *result = [NSString stringWithUTF8String:cstr];
+    return result ?: @"";
 }
 
 -(void) onNuiEventCallback:(NuiCallbackEvent)nuiEvent
@@ -293,13 +332,13 @@ static void AudioInputCallback(void *inUserData,
             [self sendEvent:@"vadEnd" data:nil];
             break;
         case EVENT_ASR_PARTIAL_RESULT:
-            [self sendEvent:@"partialResult" data:@{@"text": asr_result ? @(asr_result) : @""}];
+            [self sendEvent:@"partialResult" data:@{@"text": [self stringFromUtf8:asr_result]}];
             break;
         case EVENT_ASR_RESULT:
-            [self sendEvent:@"finalResult" data:@{@"text": asr_result ? @(asr_result) : @""}];
+            [self sendEvent:@"finalResult" data:@{@"text": [self stringFromUtf8:asr_result]}];
             break;
         case EVENT_ASR_ERROR:
-            [self sendEvent:@"error" data:@{@"code": @(code), @"message": asr_result ? @(asr_result) : @"ASR error"}];
+            [self sendEvent:@"error" data:@{@"code": @(code), @"message": [self stringFromUtf8:asr_result]}];
             break;
         case EVENT_MIC_ERROR:
             [self sendEvent:@"micError" data:nil];
@@ -318,7 +357,11 @@ static void AudioInputCallback(void *inUserData,
 - (void)sendEvent:(NSString *)type data:(NSDictionary *)data {
     NSMutableDictionary *event = [NSMutableDictionary dictionaryWithObject:type forKey:@"type"];
     if (data) [event addEntriesFromDictionary:data];
-    if (_eventSink) _eventSink(event);
+    if (_eventSink) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            _eventSink(event);
+        });
+    }
 }
 
 - (void)copySDKResources:(NSString *)workPath {
