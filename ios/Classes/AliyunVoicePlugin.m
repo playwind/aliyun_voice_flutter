@@ -2,7 +2,39 @@
 #import "NuiAsrHandler.h"
 #import "NuiTtsHandler.h"
 
-@interface AliyunVoicePlugin : NSObject <FlutterPlugin, FlutterStreamHandler>
+/// 一个 EventChannel 配一个 StreamHandler，sink 直接交给对应 handler。
+///
+/// 不能让插件实例同时充当两个通道的 handler：`onListen` 里拿不到通道身份，
+/// 只能靠「哪个槽还空着」猜——ASR 没人监听时，TTS 的 sink 会被存进 ASR 槽，
+/// TTS 事件（含 ttsEnd）全部丢失，Dart 侧永远等不到播完。
+@interface AliyunVoiceStreamHandler : NSObject <FlutterStreamHandler>
+@property (nonatomic, copy) void (^onSink)(FlutterEventSink sink);
+- (instancetype)initWithOnSink:(void (^)(FlutterEventSink sink))onSink;
+@end
+
+@implementation AliyunVoiceStreamHandler
+
+- (instancetype)initWithOnSink:(void (^)(FlutterEventSink sink))onSink {
+    self = [super init];
+    if (self) {
+        _onSink = onSink;
+    }
+    return self;
+}
+
+- (FlutterError *)onListenWithArguments:(id)arguments eventSink:(FlutterEventSink)events {
+    self.onSink(events);
+    return nil;
+}
+
+- (FlutterError *)onCancelWithArguments:(id)arguments {
+    self.onSink(nil);
+    return nil;
+}
+
+@end
+
+@interface AliyunVoicePlugin : NSObject <FlutterPlugin>
 @property (nonatomic, strong) NuiAsrHandler *asrHandler;
 @property (nonatomic, strong) NuiTtsHandler *ttsHandler;
 @property (nonatomic, copy) FlutterEventSink asrEventSink;
@@ -22,7 +54,12 @@
     FlutterEventChannel *asrEventChannel = [FlutterEventChannel
         eventChannelWithName:@"com.p1aywind.aliyun_voice/asr_events"
              binaryMessenger:registrar.messenger];
-    [asrEventChannel setStreamHandler:instance];
+    [asrEventChannel setStreamHandler:[[AliyunVoiceStreamHandler alloc]
+        initWithOnSink:^(FlutterEventSink sink) {
+            // handler 可能还没创建（Dart 先 listen 后 initialize）：先存槽，创建时取用
+            instance.asrEventSink = sink;
+            instance.asrHandler.eventSink = sink;
+        }]];
 
     FlutterMethodChannel *ttsChannel = [FlutterMethodChannel
         methodChannelWithName:@"com.p1aywind.aliyun_voice/tts"
@@ -32,7 +69,11 @@
     FlutterEventChannel *ttsEventChannel = [FlutterEventChannel
         eventChannelWithName:@"com.p1aywind.aliyun_voice/tts_events"
              binaryMessenger:registrar.messenger];
-    [ttsEventChannel setStreamHandler:instance];
+    [ttsEventChannel setStreamHandler:[[AliyunVoiceStreamHandler alloc]
+        initWithOnSink:^(FlutterEventSink sink) {
+            instance.ttsEventSink = sink;
+            instance.ttsHandler.eventSink = sink;
+        }]];
 }
 
 - (void)handleMethodCall:(FlutterMethodCall *)call result:(FlutterResult)result {
@@ -49,33 +90,6 @@
     } else {
         result(FlutterMethodNotImplemented);
     }
-}
-
-#pragma mark - FlutterStreamHandler
-
-- (FlutterError *)onListenWithArguments:(id)arguments eventSink:(FlutterEventSink)events {
-    // Determine which event channel by checking arguments
-    // Both channels use this handler, differentiate by the channel name
-    // We set both sinks; each handler only sends to its own
-    if (!self.asrEventSink) {
-        self.asrEventSink = events;
-        _asrHandler.eventSink = events;
-    } else if (!self.ttsEventSink) {
-        self.ttsEventSink = events;
-        _ttsHandler.eventSink = events;
-    }
-    return nil;
-}
-
-- (FlutterError *)onCancelWithArguments:(id)arguments {
-    if (self.asrEventSink) {
-        self.asrEventSink = nil;
-        _asrHandler.eventSink = nil;
-    } else if (self.ttsEventSink) {
-        self.ttsEventSink = nil;
-        _ttsHandler.eventSink = nil;
-    }
-    return nil;
 }
 
 @end

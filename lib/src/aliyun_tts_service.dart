@@ -13,6 +13,13 @@ class AliyunTtsService {
   Stream<TtsEvent>? _stream;
 
   /// 事件流，监听 TTS 所有回调事件
+  ///
+  /// `ttsEnd` 表示**播放完成**（三端一致）：SDK 合成结束且播放器把剩余
+  /// PCM 播完之后才上报，不是「合成结束」。连续播报时，收到 `ttsEnd`
+  /// 再 `start` 下一句才不会截断本句。
+  ///
+  /// 若在尾声 [pause] 且迟迟不 [resume]，`ttsEnd` 会推迟到 resume 之后
+  /// （或约 30s 绝对超时），连续播报请勿在等 `ttsEnd` 时长期停在 pause。
   Stream<TtsEvent> get eventStream {
     return _stream ??= _event.receiveBroadcastStream().map(
           (e) => TtsEvent.fromMap(e as Map<dynamic, dynamic>),
@@ -35,6 +42,8 @@ class AliyunTtsService {
 
   /// 开始语音合成
   ///
+  /// 会打断当前正在播放的一句：[start] 先清场再建播放器，所以下一句要在
+  /// 上一句的 `ttsEnd` 之后再 start。
   /// [text] 合成文本
   /// [voice] 发音人，默认 xiaoyun，可选值参见 https://help.aliyun.com/document_detail/84435.html
   /// [sampleRate] 采样率，默认 16000
@@ -61,12 +70,15 @@ class AliyunTtsService {
     await _method.invokeMethod<bool>('tts_cancel');
   }
 
-  /// 暂停语音合成
+  /// 暂停语音合成与播放
+  ///
+  /// 若合成已 END、播放器正在排空，pause 会推迟 `ttsEnd` 直到 [resume]
+  /// （或约 30s 超时）。
   Future<void> pause() async {
     await _method.invokeMethod<bool>('tts_pause');
   }
 
-  /// 恢复语音合成
+  /// 恢复语音合成与播放；排空中的一句会继续播完并补发 `ttsEnd`。
   Future<void> resume() async {
     await _method.invokeMethod<bool>('tts_resume');
   }

@@ -1,0 +1,2 @@
+﻿# Keep example build artifacts out of the published package
+example/**/build/

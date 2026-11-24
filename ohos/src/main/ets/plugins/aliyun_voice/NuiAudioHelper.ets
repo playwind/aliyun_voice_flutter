@@ -68,7 +68,8 @@ export class AudioRendererWrapper {
   private renderer: audio.AudioRenderer | undefined;
   private callback: IAudioRendererCallback;
   private finishSend: boolean = false;
-  private pendingStart: boolean = false;
+  /** 异步 create 完成前的挂起开播请求：0=无 1=start(清 finish) 2=resume(保留 finish)。 */
+  private pendingStartMode: number = 0;
   private state: audio.AudioState = audio.AudioState.STATE_NEW;
 
   constructor(callback: IAudioRendererCallback) {
@@ -104,9 +105,10 @@ export class AudioRendererWrapper {
           this.state = state;
           this.callback.onStateChanged(state);
         });
-        if (this.pendingStart) {
-          this.pendingStart = false;
-          this.doStart();
+        if (this.pendingStartMode !== 0) {
+          const mode = this.pendingStartMode;
+          this.pendingStartMode = 0;
+          this.doStart(mode === 1);
         }
       });
       return true;
@@ -116,26 +118,53 @@ export class AudioRendererWrapper {
     }
   }
 
-  private doStart() {
-    this.finishSend = false;
+  private doStart(resetFinish: boolean) {
+    if (resetFinish) {
+      this.finishSend = false;
+    }
     this.renderer?.start();
   }
 
+  /** 新会话开播：清空 finishSend。 */
   start() {
     if (this.renderer) {
-      this.doStart();
+      this.doStart(true);
     } else {
-      this.pendingStart = true;
+      this.pendingStartMode = 1;
+    }
+  }
+
+  /**
+   * pause 之后恢复：不碰 finishSend。
+   * END 已到时必须保留 finish 标记，resume 后才能继续补尾并上报 ttsEnd。
+   */
+  resume() {
+    if (this.renderer) {
+      this.doStart(false);
+    } else {
+      // 勿覆盖已有的 start(1)：新会话 start 优先于 resume
+      if (this.pendingStartMode === 0) {
+        this.pendingStartMode = 2;
+      }
+    }
+  }
+
+  /** 暂停播放（对齐 Android AudioTrack.pause / iOS AudioOutputUnitStop）。 */
+  pause() {
+    try {
+      this.renderer?.pause();
+    } catch (e) {
+      console.error(`AudioRenderer pause failed: ${e}`);
     }
   }
 
   stop() {
-    this.pendingStart = false;
+    this.pendingStartMode = 0;
     this.renderer?.stop();
   }
 
   release() {
-    this.pendingStart = false;
+    this.pendingStartMode = 0;
     this.renderer?.release();
     this.renderer = undefined;
   }
@@ -177,6 +206,16 @@ export class AudioRendererWrapper {
 
   checkFinish(): boolean {
     return this.finishSend;
+  }
+
+  /** renderer 是否处于运行态（没在跑就不会再来 writeData 回调）。 */
+  isRunning(): boolean {
+    return this.state === audio.AudioState.STATE_RUNNING;
+  }
+
+  /** 是否处于 pause（resume/start 后 writeData 会继续）。 */
+  isPaused(): boolean {
+    return this.state === audio.AudioState.STATE_PAUSED;
   }
 }
 

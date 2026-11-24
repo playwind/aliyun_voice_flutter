@@ -23,9 +23,17 @@ typedef enum {
     int _capacity;
     AudioPlayerState _state;
     AudioStreamBasicDescription _format;
+    dispatch_block_t _drainWatchdog;
 }
 @property (nonatomic, assign) BOOL draining;
+/** END 登记的「播完」回调；缓冲读空（真正播完）后在主线程触发一次。 */
+@property (nonatomic, copy) void (^onDrained)(void);
 @end
+
+/** pause 期间渲染回调停摆时的绝对上限（秒），对齐 Android DRAIN_PAUSED_TIMEOUT。 */
+static const NSTimeInterval kDrainPausedTimeoutSec = 30.0;
+
+static void finishDrainLocked(NuiAudioPlayer *player);
 
 @implementation NuiAudioPlayer
 
@@ -125,6 +133,51 @@ typedef enum {
     return YES;
 }
 
+static void cancelDrainWatchdogLocked(NuiAudioPlayer *player) {
+    if (player->_drainWatchdog) {
+        dispatch_block_cancel(player->_drainWatchdog);
+        player->_drainWatchdog = nil;
+    }
+}
+
+static void armDrainWatchdogLocked(NuiAudioPlayer *player) {
+    cancelDrainWatchdogLocked(player);
+    __weak NuiAudioPlayer *weakPlayer = player;
+    dispatch_block_t block = dispatch_block_create(0, ^{
+        NuiAudioPlayer *strong = weakPlayer;
+        if (!strong) return;
+        @synchronized (strong) {
+            if (strong->_state == PLAYER_STATE_DRAINING && strong.onDrained) {
+                NSLog(@"TTSPlayer: drain absolute timeout");
+                finishDrainLocked(strong);
+            }
+        }
+    });
+    player->_drainWatchdog = block;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kDrainPausedTimeoutSec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(),
+                   block);
+}
+
+// 调用方需已持有 @synchronized(player)：摘掉回调，主线程上停播放单元并回调。
+static void finishDrainLocked(NuiAudioPlayer *player) {
+    cancelDrainWatchdogLocked(player);
+    player->_state = PLAYER_STATE_STOPPED;
+    player->_draining = NO;
+    void (^completion)(void) = player.onDrained;
+    player.onDrained = nil;
+    AudioUnit unit = player->_playUnit;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // 排空到主线程执行之间，播放单元可能已被下一次 start / release 释放
+        @synchronized (player) {
+            if (unit != NULL && player->_playUnit == unit) {
+                AudioOutputUnitStop(unit);
+            }
+        }
+        if (completion) completion();
+    });
+}
+
 static OSStatus PlayCallback(void *inRefCon,
                              AudioUnitRenderActionFlags *ioActionFlags,
                              const AudioTimeStamp *inTimeStamp,
@@ -146,10 +199,7 @@ static OSStatus PlayCallback(void *inRefCon,
         } else {
             memset(output, 0, requestedBytes);
             if (player.draining && player->_state == PLAYER_STATE_DRAINING) {
-                player->_state = PLAYER_STATE_STOPPED;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    AudioOutputUnitStop(player->_playUnit);
-                });
+                finishDrainLocked(player);
             }
         }
     }
@@ -160,6 +210,7 @@ static OSStatus PlayCallback(void *inRefCon,
     if (_state == PLAYER_STATE_PLAYING) return;
     _state = PLAYER_STATE_PLAYING;
     _draining = NO;
+    _onDrained = nil;
     _writeOffset = 0;
     _readOffset = 0;
     _dataSize = 0;
@@ -211,16 +262,26 @@ static OSStatus PlayCallback(void *inRefCon,
     return _dataSize;
 }
 
-- (void)drain {
+/**
+ * END：排空缓冲后在主线程回调 completion（真正的「播完」）。
+ * SDK 的 END 只表示合成结束，此时缓冲里通常还有没播的 PCM。
+ * pause 期间渲染回调停摆：有余量则等 resume，并挂绝对超时兜底。
+ */
+- (void)drainWithCompletion:(void (^)(void))completion {
     @synchronized (self) {
         _draining = YES;
-        if (_dataSize == 0) {
-            _state = PLAYER_STATE_STOPPED;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                AudioOutputUnitStop(self->_playUnit);
-            });
-        } else {
+        cancelDrainWatchdogLocked(self);
+        BOOL hasData = _dataSize > 0;
+        BOOL canDrain = (_state == PLAYER_STATE_PLAYING || _state == PLAYER_STATE_DRAINING);
+        if (hasData && canDrain) {
+            _onDrained = completion;
             _state = PLAYER_STATE_DRAINING;
+            // pause 时 unit 已停，resume 后继续；绝对超时避免永远无 ttsEnd
+            armDrainWatchdogLocked(self);
+        } else {
+            // 没有可播的数据：等不到渲染回调，当场完成（必须先挂上 completion）
+            _onDrained = completion;
+            finishDrainLocked(self);
         }
     }
     NSLog(@"TTSPlayer: draining, remaining=%d bytes", _dataSize);
@@ -228,8 +289,10 @@ static OSStatus PlayCallback(void *inRefCon,
 
 - (void)stop {
     @synchronized (self) {
+        cancelDrainWatchdogLocked(self);
         _state = PLAYER_STATE_STOPPED;
         _draining = NO;
+        _onDrained = nil;
         _dataSize = 0;
         _writeOffset = 0;
         _readOffset = 0;
@@ -239,14 +302,22 @@ static OSStatus PlayCallback(void *inRefCon,
 }
 
 - (void)pausePlayback {
-    if (_state == PLAYER_STATE_PLAYING || _state == PLAYER_STATE_DRAINING) {
-        AudioOutputUnitStop(_playUnit);
+    @synchronized (self) {
+        if (_state == PLAYER_STATE_PLAYING || _state == PLAYER_STATE_DRAINING) {
+            AudioOutputUnitStop(_playUnit);
+            // 已在排空且缓冲已空：渲染不会再跑，当场完成，避免漏 ttsEnd
+            if (_state == PLAYER_STATE_DRAINING && _dataSize <= 0) {
+                finishDrainLocked(self);
+            }
+        }
     }
 }
 
 - (void)resumePlayback {
-    if (_state == PLAYER_STATE_PLAYING || _state == PLAYER_STATE_DRAINING) {
-        AudioOutputUnitStart(_playUnit);
+    @synchronized (self) {
+        if (_state == PLAYER_STATE_PLAYING || _state == PLAYER_STATE_DRAINING) {
+            AudioOutputUnitStart(_playUnit);
+        }
     }
 }
 
@@ -274,6 +345,12 @@ static OSStatus PlayCallback(void *inRefCon,
 @property (nonatomic, strong) NeoNuiTts *nuiTts;
 @property (nonatomic, strong) NuiAudioPlayer *audioPlayer;
 @property (nonatomic, assign) BOOL initialized;
+/**
+ * 会话世代：每次 start / cancel / release 以及 SDK 的 CANCEL / ERROR 递增。
+ * END 之后迟到的「播完」只有世代仍一致才上报，避免把下一句误判成已播完。
+ * 通过 [bumpSessionGen] 在 @synchronized 下自增，避免回调线程与主线程丢更新。
+ */
+@property (assign) NSUInteger sessionGen;
 @end
 
 @implementation NuiTtsHandler
@@ -286,6 +363,7 @@ static OSStatus PlayCallback(void *inRefCon,
         _nuiTts.delegate = self;
         _audioPlayer = [[NuiAudioPlayer alloc] init];
         _initialized = NO;
+        _sessionGen = 0;
     }
     return self;
 }
@@ -364,8 +442,10 @@ static OSStatus PlayCallback(void *inRefCon,
     }
 
     [_audioPlayer releasePlayer];
+    [self bumpSessionGen];
     _audioPlayer = [[NuiAudioPlayer alloc] init];
     if (![_audioPlayer createWithSampleRate:sampleRate]) {
+        [_audioPlayer releasePlayer];
         result([FlutterError errorWithCode:@"TTS_PLAYER_ERROR" message:@"Failed to create audio player" details:nil]);
         return;
     }
@@ -381,10 +461,15 @@ static OSStatus PlayCallback(void *inRefCon,
     [_nuiTts nui_tts_set_param:"tts_version" value:charNum > 300 ? "1" : "0"];
 
     int ret = [_nuiTts nui_tts_play:"1" taskId:"" text:[text UTF8String]];
-    if (ret == 0) result(@(YES));
-    else result([FlutterError errorWithCode:@"TTS_START_FAILED"
+    if (ret == 0) {
+        result(@(YES));
+    } else {
+        // 对齐 Android：SDK 没接下这次合成时立刻收掉空转的播放器
+        [_audioPlayer releasePlayer];
+        result([FlutterError errorWithCode:@"TTS_START_FAILED"
                                      message:[NSString stringWithFormat:@"startTts returned %d", ret]
                                      details:nil]);
+    }
 }
 
 - (void)handleCancel:(FlutterResult)result {
@@ -392,6 +477,7 @@ static OSStatus PlayCallback(void *inRefCon,
         result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
         return;
     }
+    [self bumpSessionGen];
     [_audioPlayer stop];
     int ret = [_nuiTts nui_tts_cancel:""];
     if (ret == 0) result(@(YES));
@@ -431,6 +517,7 @@ static OSStatus PlayCallback(void *inRefCon,
         result(@(YES));
         return;
     }
+    [self bumpSessionGen];
     [_audioPlayer releasePlayer];
     int ret = [_nuiTts nui_tts_release];
     _initialized = NO;
@@ -447,33 +534,42 @@ static OSStatus PlayCallback(void *inRefCon,
         case TTS_EVENT_START:
             // Start player when TTS stream begins (matching demo pattern)
             [_audioPlayer start];
-            [self sendEvent:@"ttsStart" data:@{@"taskId": taskid ? @(taskid) : @""}];
+            [self sendEventOnMain:@"ttsStart" data:@{@"taskId": taskid ? @(taskid) : @""}];
             break;
-        case TTS_EVENT_END:
-            // Drain: let remaining buffered audio finish playing
-            [_audioPlayer drain];
-            [self sendEvent:@"ttsEnd" data:@{@"taskId": taskid ? @(taskid) : @""}];
+        case TTS_EVENT_END: {
+            // 合成结束 ≠ 播放结束：等缓冲播空后再上报 ttsEnd，
+            // 否则下一句 start 会把本句还没播的尾巴截掉。
+            // taskid 是 SDK 回调里的 C 字符串，回调返回后可能失效，先拷贝。
+            NSString *endTaskId = taskid ? @(taskid) : @"";
+            NSUInteger gen = self.sessionGen;
+            __weak NuiTtsHandler *weakSelf = self;
+            [_audioPlayer drainWithCompletion:^{
+                [weakSelf emitTtsEndForGeneration:gen taskId:endTaskId];
+            }];
             break;
+        }
         case TTS_EVENT_CANCEL:
+            [self bumpSessionGen];
             [_audioPlayer stop];
-            [self sendEvent:@"ttsCancel" data:nil];
+            [self sendEventOnMain:@"ttsCancel" data:nil];
             break;
         case TTS_EVENT_PAUSE:
             [_audioPlayer pausePlayback];
-            [self sendEvent:@"ttsPause" data:nil];
+            [self sendEventOnMain:@"ttsPause" data:nil];
             break;
         case TTS_EVENT_RESUME:
             [_audioPlayer resumePlayback];
-            [self sendEvent:@"ttsResume" data:nil];
+            [self sendEventOnMain:@"ttsResume" data:nil];
             break;
         case TTS_EVENT_ERROR: {
+            [self bumpSessionGen];
             const char *errMsg = [_nuiTts nui_tts_get_param:"error_msg"];
             [_audioPlayer stop];
-            [self sendEvent:@"ttsError" data:@{
+            [self sendEventOnMain:@"ttsError" data:@{
                 @"code": @(code),
                 @"message": errMsg ? @(errMsg) : @"TTS error",
-                @"taskId": taskid ? @(taskid) : @""
-            }];
+                @"taskId": taskid ? @(taskid) : @""}
+            ];
             break;
         }
         default:
@@ -493,10 +589,31 @@ static OSStatus PlayCallback(void *inRefCon,
 
 #pragma mark - Helpers
 
+/** 缓冲播空后上报 ttsEnd；统一走主线程，期间发生过 start/cancel/error 则丢弃。 */
+- (void)emitTtsEndForGeneration:(NSUInteger)gen taskId:(NSString *)taskId {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.sessionGen != gen) return;
+        [self sendEvent:@"ttsEnd" data:@{@"taskId": taskId ?: @""}];
+    });
+}
+
+- (NSUInteger)bumpSessionGen {
+    @synchronized (self) {
+        return ++_sessionGen;
+    }
+}
+
 - (void)sendEvent:(NSString *)type data:(NSDictionary *)data {
     NSMutableDictionary *event = [NSMutableDictionary dictionaryWithObject:type forKey:@"type"];
     if (data) [event addEntriesFromDictionary:data];
     if (_eventSink) _eventSink(event);
+}
+
+/// FlutterEventSink 只能在主线程调；SDK 回调落在哪个线程不确定，统一切主线程再发。
+- (void)sendEventOnMain:(NSString *)type data:(NSDictionary *)data {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self sendEvent:type data:data];
+    });
 }
 
 - (void)copySDKResources:(NSString *)workPath {

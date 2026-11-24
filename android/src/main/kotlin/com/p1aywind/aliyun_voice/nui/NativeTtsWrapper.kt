@@ -9,12 +9,21 @@ import com.alibaba.idst.nui.CommonUtils
 import com.alibaba.idst.nui.Constants
 import com.alibaba.idst.nui.INativeTtsCallback
 import com.alibaba.idst.nui.NativeNui
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * 阿里云 NUI TTS 封装。
+ *
+ * 播放器生命周期对齐 iOS [NuiTtsHandler] / OHOS [NuiTtsHandler]：
+ * - start 前清场再建 AudioTrack；
+ * - END 只标记排空，不在回调里 join；
+ * - CANCEL/ERROR 异步释放播放器，避免卡主线程。
+ *
+ * 事件语义：SDK 的 END 只表示合成结束，此时播放器里通常还压着未播的 PCM。
+ * 上报给 Flutter 的 `ttsEnd` 统一等播放器排空（真正播完）之后才发，
+ * 调用方收到 `ttsEnd` 再 start 下一句才不会截断本句。
+ */
 class NativeTtsWrapper(
     private val context: Context,
     private val onEvent: (String, Bundle?) -> Unit
@@ -22,13 +31,18 @@ class NativeTtsWrapper(
 
     companion object {
         private const val TAG = "NativeTtsWrapper"
-        private const val WORK_DIR_NAME = "nui_tts_workspace"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val nui = NativeNui(Constants.ModeType.MODE_TTS)
     private var audioPlayer = AudioPlayer()
     private var initialized = false
+
+    /**
+     * 会话世代：每次 start / cancel / release 以及 SDK 的 CANCEL / ERROR 递增。
+     * END 之后迟到的「播完」只有世代仍一致才上报，避免把下一句误判成已播完。
+     */
+    private val sessionGen = AtomicInteger(0)
 
     fun initialize(appKey: String, token: String, deviceId: String): Int {
         val workPath = CommonUtils.getModelPath(context)
@@ -54,11 +68,14 @@ class NativeTtsWrapper(
     }
 
     fun startTts(text: String, voice: String, sampleRate: Int, speed: Float, volume: Float): Int {
+        sessionGen.incrementAndGet()
+        // 对齐 iOS：每次 start 先清旧播放器再建，避免复用僵死会话。
+        audioPlayer.prepareForStart()
         if (!audioPlayer.create(sampleRate)) {
             return -1
         }
 
-        audioPlayer.play();
+        audioPlayer.play()
 
         nui.setparamTts("font_name", voice)
         nui.setparamTts("sample_rate", sampleRate.toString())
@@ -68,10 +85,18 @@ class NativeTtsWrapper(
         val charNum = nui.getUtf8CharsNum(text)
         nui.setparamTts("tts_version", if (charNum > 300) "1" else "0")
 
-        return nui.startTts("1", "", text)
+        val ret = nui.startTts("1", "", text)
+        if (ret != 0) {
+            // SDK 没接下这次合成：不会有 END 来收尾，立刻收掉空转的播放线程
+            audioPlayer.release()
+        }
+        return ret
     }
 
-    fun cancelTts(): Int = nui.cancelTts("")
+    fun cancelTts(): Int {
+        sessionGen.incrementAndGet()
+        return nui.cancelTts("")
+    }
 
     fun pauseTts(): Int {
         audioPlayer.pause()
@@ -84,7 +109,9 @@ class NativeTtsWrapper(
     }
 
     fun release(): Int {
-        audioPlayer.release()
+        sessionGen.incrementAndGet()
+        // 整机释放需等播放线程退出，避免 AudioTrack 泄漏。
+        audioPlayer.waitAndRelease()
         val ret = nui.tts_release()
         if (ret == 0) {
             initialized = false
@@ -94,16 +121,30 @@ class NativeTtsWrapper(
 
     // INativeTtsCallback
 
-    override fun onTtsEventCallback(event: INativeTtsCallback.TtsEvent?, taskId: String?, retCode: Int) {
+    override fun onTtsEventCallback(
+        event: INativeTtsCallback.TtsEvent?,
+        taskId: String?,
+        retCode: Int
+    ) {
         Log.i(TAG, "onTtsEventCallback: event=$event taskId=$taskId retCode=$retCode")
         when (event) {
             INativeTtsCallback.TtsEvent.TTS_EVENT_START -> {
                 sendEvent("ttsStart", Bundle().apply { putString("taskId", taskId ?: "") })
             }
             INativeTtsCallback.TtsEvent.TTS_EVENT_END -> {
-                sendEvent("ttsEnd", Bundle().apply { putString("taskId", taskId ?: "") })
+                // 合成结束 ≠ 播放结束：等播放器排空、停掉 track 后再上报 ttsEnd。
+                // 下一句 start 会清场，过早上报就会把本句还没播的尾巴截掉。
+                val gen = sessionGen.get()
+                Log.i(
+                    TAG,
+                    "TTS_EVENT_END pending=${audioPlayer.pendingBytes()}B " +
+                        "received=${audioPlayer.receivedBytes}B"
+                )
+                audioPlayer.setFinish { emitTtsEnd(gen, taskId) }
             }
             INativeTtsCallback.TtsEvent.TTS_EVENT_CANCEL -> {
+                sessionGen.incrementAndGet()
+                // release() 异步 dispose，回调线程立即返回。
                 audioPlayer.release()
                 sendEvent("ttsCancel", null)
             }
@@ -114,6 +155,7 @@ class NativeTtsWrapper(
                 sendEvent("ttsResume", null)
             }
             INativeTtsCallback.TtsEvent.TTS_EVENT_ERROR -> {
+                sessionGen.incrementAndGet()
                 val errorMsg = nui.getparamTts("error_msg")
                 audioPlayer.release()
                 sendEvent("ttsError", Bundle().apply {
@@ -145,7 +187,23 @@ class NativeTtsWrapper(
         }
     }
 
-    private fun buildTicket(appKey: String, token: String, deviceId: String, workPath: String): String {
+    /**
+     * 播放器排空后上报 ttsEnd（来自播放线程）。主线程上再校验会话世代：
+     * 期间发生过 start / cancel / error 的话，这次「播完」已作废，丢弃。
+     */
+    private fun emitTtsEnd(gen: Int, taskId: String?) {
+        mainHandler.post {
+            if (sessionGen.get() != gen) return@post
+            sendEvent("ttsEnd", Bundle().apply { putString("taskId", taskId ?: "") })
+        }
+    }
+
+    private fun buildTicket(
+        appKey: String,
+        token: String,
+        deviceId: String,
+        workPath: String
+    ): String {
         return JSONObject().apply {
             put("app_key", appKey)
             put("token", token)
