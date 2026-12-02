@@ -1,3 +1,8 @@
+## 0.0.8
+
+- Migrate Android plugin to Flutter built-in Kotlin (remove Kotlin Gradle Plugin).
+- Raise minimum Flutter version to 3.44.0.
+
 ## 0.0.7
 
 - Strip unused offline SDK assets (embedded TTS model, `aijia` voice, `kws.bin`,
