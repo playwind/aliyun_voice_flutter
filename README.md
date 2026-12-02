@@ -32,7 +32,7 @@ Add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  aliyun_voice: ^0.0.1
+  aliyun_voice: ^0.0.7
 ```
 
 ### Android

@@ -1,3 +1,9 @@
+## 0.0.7
+
+- Strip unused offline SDK assets (embedded TTS model, `aijia` voice, `kws.bin`,
+  `vad.bin`) from Android and iOS bundles. Cloud ASR/TTS only; local VAD/KWS
+  flags in `cei.json` disabled. Saves ~20 MB across platforms.
+
 ## 0.0.6
 
 - Android TTS: fix UI freeze on cancel/error — `AudioPlayer.release()` no longer

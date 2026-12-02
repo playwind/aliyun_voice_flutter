@@ -14,8 +14,8 @@
 	"cei_param_max_cache_frames":1000,
 	"cei_param_is_aec_bf_active":false,
 	"cei_param_is_agc_active":false,
-	"cei_param_is_vad_active":true,
-	"cei_param_is_kws_active":true,
+	"cei_param_is_vad_active":false,
+	"cei_param_is_kws_active":false,
 	"cei_param_is_sr_active":true
   },
   "asp":{
