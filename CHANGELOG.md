@@ -1,3 +1,9 @@
+## 0.0.9
+
+- Add iOS Swift Package Manager support alongside CocoaPods. Sources and the
+  vendored `nuisdk.xcframework` now live under `ios/aliyun_voice/`, matching
+  Flutter's plugin SPM layout.
+
 ## 0.0.8
 
 - Migrate Android plugin to Flutter built-in Kotlin (remove Kotlin Gradle Plugin).

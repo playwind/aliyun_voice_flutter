@@ -2,7 +2,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface AliyunVoicePlugin : NSObject <FlutterPlugin, FlutterStreamHandler>
+@interface AliyunVoicePlugin : NSObject <FlutterPlugin>
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar;
 

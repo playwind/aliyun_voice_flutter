@@ -1,4 +1,4 @@
-#import <Flutter/Flutter.h>
+#import "AliyunVoicePlugin.h"
 #import "NuiAsrHandler.h"
 #import "NuiTtsHandler.h"
 
@@ -34,7 +34,7 @@
 
 @end
 
-@interface AliyunVoicePlugin : NSObject <FlutterPlugin>
+@interface AliyunVoicePlugin ()
 @property (nonatomic, strong) NuiAsrHandler *asrHandler;
 @property (nonatomic, strong) NuiTtsHandler *ttsHandler;
 @property (nonatomic, copy) FlutterEventSink asrEventSink;

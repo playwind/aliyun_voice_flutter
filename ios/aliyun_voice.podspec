@@ -10,12 +10,13 @@ Pod::Spec.new do |s|
   s.author           = { 'p1aywind' => 'p1aywind@example.com' }
   s.source           = { :path => '.' }
 
-  s.source_files     = 'Classes/**/*.{h,m}'
-  s.public_header_files = 'Classes/**/*.h'
+  # SPM 布局：源码与 xcframework 都放在 aliyun_voice/ 包目录内，CocoaPods 与 SPM 共用一份。
+  s.source_files     = 'aliyun_voice/Sources/aliyun_voice/**/*.{h,m}'
+  s.public_header_files = 'aliyun_voice/Sources/aliyun_voice/include/**/*.h'
 
-  s.vendored_frameworks = 'nuisdk.framework'
+  s.vendored_frameworks = 'aliyun_voice/nuisdk.xcframework'
   s.resource_bundles = {
-    'AliyunVoice' => ['nuisdk.framework/Resources.bundle/**/*']
+    'AliyunVoice' => ['aliyun_voice/nuisdk.xcframework/ios-arm64/nuisdk.framework/Resources.bundle/**/*']
   }
 
   s.pod_target_xcconfig = {

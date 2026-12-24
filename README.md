@@ -32,7 +32,7 @@ Add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  aliyun_voice: ^0.0.7
+  aliyun_voice: ^0.0.9
 ```
 
 ### Android
@@ -45,6 +45,8 @@ Add microphone permission to `android/app/src/main/AndroidManifest.xml`:
 ```
 
 ### iOS
+
+The plugin supports both Swift Package Manager (Flutter 3.44+) and CocoaPods. No extra native setup is required.
 
 Add microphone permission to `ios/Runner/Info.plist`:
 
