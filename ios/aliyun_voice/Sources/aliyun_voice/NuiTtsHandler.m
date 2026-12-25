@@ -21,6 +21,7 @@ typedef enum {
     int _readOffset;
     int _dataSize;
     int _capacity;
+    int _sampleRate;
     AudioPlayerState _state;
     AudioStreamBasicDescription _format;
     dispatch_block_t _drainWatchdog;
@@ -45,10 +46,46 @@ static void finishDrainLocked(NuiAudioPlayer *player);
         _writeOffset = 0;
         _readOffset = 0;
         _dataSize = 0;
+        _sampleRate = 0;
         _state = PLAYER_STATE_IDLE;
         _draining = NO;
     }
     return self;
+}
+
+/**
+ * 新语句开播前清场：只清缓冲 / 取消 drain，不调用 AudioOutputUnitStop。
+ * Stop 会等渲染回调结束，在方法通道主线程上极易卡死；复用时让 unit
+ * 继续跑（空缓冲输出静音），下一句 PCM 直接写入即可。
+ */
+- (void)prepareForReuse {
+    @synchronized (self) {
+        cancelDrainWatchdogLocked(self);
+        _draining = NO;
+        _onDrained = nil;
+        _dataSize = 0;
+        _writeOffset = 0;
+        _readOffset = 0;
+        // DRAINING → PLAYING：unit 仍在跑，TTS_EVENT_START 里 start 会早退
+        if (_state == PLAYER_STATE_DRAINING) {
+            _state = PLAYER_STATE_PLAYING;
+        }
+    }
+    NSLog(@"TTSPlayer: prepared for reuse (no AudioOutputUnitStop)");
+}
+
+/**
+ * 确保有可用 unit：同采样率直接复用；采样率变化或未创建则重建。
+ * AVAudioSession 仅在真正新建 unit 时激活一次。
+ */
+- (BOOL)ensureCreatedWithSampleRate:(int)sampleRate {
+    if (_playUnit != NULL && _sampleRate == sampleRate) {
+        return YES;
+    }
+    if (_playUnit != NULL) {
+        [self releasePlayer];
+    }
+    return [self createWithSampleRate:sampleRate];
 }
 
 - (BOOL)createWithSampleRate:(int)sampleRate {
@@ -128,6 +165,7 @@ static void finishDrainLocked(NuiAudioPlayer *player);
         return NO;
     }
 
+    _sampleRate = sampleRate;
     _state = PLAYER_STATE_INIT;
     NSLog(@"TTSPlayer: created with sampleRate=%d", sampleRate);
     return YES;
@@ -159,23 +197,23 @@ static void armDrainWatchdogLocked(NuiAudioPlayer *player) {
                    block);
 }
 
-// 调用方需已持有 @synchronized(player)：摘掉回调，主线程上停播放单元并回调。
+/**
+ * 调用方需已持有 @synchronized(player)。
+ * 故意不调用 AudioOutputUnitStop：在主线程持锁 Stop 会等渲染回调，
+ * 回调又要同锁 → 死锁，Sentry 报 fully-blocking App Hang。
+ * unit 继续跑、空缓冲输出静音；下一句 start / prepareForReuse 直接写 PCM。
+ */
 static void finishDrainLocked(NuiAudioPlayer *player) {
     cancelDrainWatchdogLocked(player);
     player->_state = PLAYER_STATE_STOPPED;
     player->_draining = NO;
     void (^completion)(void) = player.onDrained;
     player.onDrained = nil;
-    AudioUnit unit = player->_playUnit;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        // 排空到主线程执行之间，播放单元可能已被下一次 start / release 释放
-        @synchronized (player) {
-            if (unit != NULL && player->_playUnit == unit) {
-                AudioOutputUnitStop(unit);
-            }
-        }
-        if (completion) completion();
-    });
+    if (completion) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion();
+        });
+    }
 }
 
 static OSStatus PlayCallback(void *inRefCon,
@@ -207,13 +245,16 @@ static OSStatus PlayCallback(void *inRefCon,
 }
 
 - (void)start {
-    if (_state == PLAYER_STATE_PLAYING) return;
-    _state = PLAYER_STATE_PLAYING;
-    _draining = NO;
-    _onDrained = nil;
-    _writeOffset = 0;
-    _readOffset = 0;
-    _dataSize = 0;
+    @synchronized (self) {
+        // 复用路径下 unit 常已在跑（drain 后不停机）；只恢复状态，避免无谓 Start
+        if (_state == PLAYER_STATE_PLAYING) return;
+        _state = PLAYER_STATE_PLAYING;
+        _draining = NO;
+        _onDrained = nil;
+        _writeOffset = 0;
+        _readOffset = 0;
+        _dataSize = 0;
+    }
     OSStatus status = AudioOutputUnitStart(_playUnit);
     if (status != noErr) {
         NSLog(@"TTSPlayer: AudioOutputUnitStart failed: %d", (int)status);
@@ -288,6 +329,7 @@ static OSStatus PlayCallback(void *inRefCon,
 }
 
 - (void)stop {
+    // 日常打断只用 prepareForReuse。此处 Stop 仅给最终 releasePlayer 用。
     @synchronized (self) {
         cancelDrainWatchdogLocked(self);
         _state = PLAYER_STATE_STOPPED;
@@ -297,27 +339,43 @@ static OSStatus PlayCallback(void *inRefCon,
         _writeOffset = 0;
         _readOffset = 0;
     }
-    AudioOutputUnitStop(_playUnit);
+    // 绝不在持锁时 Stop；且勿在主线程调用（release 已在 sdkQueue）
+    if (_playUnit) {
+        AudioOutputUnitStop(_playUnit);
+    }
     NSLog(@"TTSPlayer: stopped");
 }
 
 - (void)pausePlayback {
+    BOOL shouldStop = NO;
     @synchronized (self) {
         if (_state == PLAYER_STATE_PLAYING || _state == PLAYER_STATE_DRAINING) {
-            AudioOutputUnitStop(_playUnit);
+            shouldStop = YES;
             // 已在排空且缓冲已空：渲染不会再跑，当场完成，避免漏 ttsEnd
             if (_state == PLAYER_STATE_DRAINING && _dataSize <= 0) {
                 finishDrainLocked(self);
+                shouldStop = NO;
             }
         }
+    }
+    // pause 必须停 unit；放到后台队列，避免主线程 / 持锁死锁
+    if (shouldStop && _playUnit) {
+        AudioUnit unit = _playUnit;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            AudioOutputUnitStop(unit);
+        });
     }
 }
 
 - (void)resumePlayback {
+    BOOL shouldStart = NO;
     @synchronized (self) {
         if (_state == PLAYER_STATE_PLAYING || _state == PLAYER_STATE_DRAINING) {
-            AudioOutputUnitStart(_playUnit);
+            shouldStart = YES;
         }
+    }
+    if (shouldStart) {
+        AudioOutputUnitStart(_playUnit);
     }
 }
 
@@ -329,8 +387,25 @@ static OSStatus PlayCallback(void *inRefCon,
         AudioComponentInstanceDispose(_playUnit);
         _playUnit = NULL;
     }
+    _sampleRate = 0;
     _state = PLAYER_STATE_IDLE;
     NSLog(@"TTSPlayer: released");
+}
+
+/**
+ * 最终 teardown 时异步去激活会话；勿在采样率重建路径调用，
+ * 否则会与紧接着的 setActive:YES 竞态。
+ */
+- (void)deactivateSessionAsync {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSError *error = nil;
+        [[AVAudioSession sharedInstance] setActive:NO
+                                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                             error:&error];
+        if (error) {
+            NSLog(@"TTSPlayer: deactivate AVAudioSession failed: %@", error);
+        }
+    });
 }
 
 - (void)dealloc {
@@ -351,6 +426,12 @@ static OSStatus PlayCallback(void *inRefCon,
  * 通过 [bumpSessionGen] 在 @synchronized 下自增，避免回调线程与主线程丢更新。
  */
 @property (assign) NSUInteger sessionGen;
+/**
+ * 所有 NeoNuiTts / 播放器控制串行执行。
+ * nui_tts_play 等会在 SDK 内部 wait（TtsThreadMgr "no task active, wait here"），
+ * 若跑在 Flutter 方法通道主线程会直接 Sentry App Hang。
+ */
+@property (nonatomic, strong) dispatch_queue_t sdkQueue;
 @end
 
 @implementation NuiTtsHandler
@@ -364,6 +445,7 @@ static OSStatus PlayCallback(void *inRefCon,
         _audioPlayer = [[NuiAudioPlayer alloc] init];
         _initialized = NO;
         _sessionGen = 0;
+        _sdkQueue = dispatch_queue_create("com.p1aywind.aliyun_voice.tts.sdk", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -401,35 +483,36 @@ static OSStatus PlayCallback(void *inRefCon,
     NSString *workPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
     workPath = [workPath stringByAppendingPathComponent:@"nui_tts_workspace"];
 
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:workPath withIntermediateDirectories:YES attributes:nil error:nil];
-    [self copySDKResources:workPath];
+    __weak NuiTtsHandler *weakSelf = self;
+    dispatch_async(_sdkQueue, ^{
+        NuiTtsHandler *self = weakSelf;
+        if (!self) return;
 
-    NSString *params = [NSString stringWithFormat:
-        @"{\"app_key\":\"%@\",\"token\":\"%@\",\"device_id\":\"%@\","
-        "\"url\":\"wss://nls-gateway.cn-shanghai.aliyuncs.com:443/ws/v1\","
-        "\"workspace\":\"%@\",\"mode_type\":\"2\",\"service_protocol\":\"0\"}",
-        appKey, token, deviceId, workPath];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:workPath withIntermediateDirectories:YES attributes:nil error:nil];
+        [self copySDKResources:workPath];
 
-    int ret = [_nuiTts nui_tts_initialize:[params UTF8String]
-                                  logLevel:NUI_LOG_LEVEL_VERBOSE
-                                   saveLog:YES];
-    if (ret == 0) {
-        _initialized = YES;
-        result(@(YES));
-    } else {
-        result([FlutterError errorWithCode:@"TTS_INIT_FAILED"
-                                   message:[NSString stringWithFormat:@"tts_initialize returned %d", ret]
-                                   details:nil]);
-    }
+        NSString *params = [NSString stringWithFormat:
+            @"{\"app_key\":\"%@\",\"token\":\"%@\",\"device_id\":\"%@\","
+            "\"url\":\"wss://nls-gateway.cn-shanghai.aliyuncs.com:443/ws/v1\","
+            "\"workspace\":\"%@\",\"mode_type\":\"2\",\"service_protocol\":\"0\"}",
+            appKey, token, deviceId, workPath];
+
+        int ret = [self.nuiTts nui_tts_initialize:[params UTF8String]
+                                          logLevel:NUI_LOG_LEVEL_VERBOSE
+                                           saveLog:YES];
+        if (ret == 0) {
+            self.initialized = YES;
+            result(@(YES));
+        } else {
+            result([FlutterError errorWithCode:@"TTS_INIT_FAILED"
+                                       message:[NSString stringWithFormat:@"tts_initialize returned %d", ret]
+                                       details:nil]);
+        }
+    });
 }
 
 - (void)handleStart:(FlutterMethodCall *)call result:(FlutterResult)result {
-    if (!_initialized) {
-        result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
-        return;
-    }
-
     NSString *text = call.arguments[@"text"];
     NSString *voice = call.arguments[@"voice"] ?: @"xiaoyun";
     int sampleRate = [call.arguments[@"sampleRate"] intValue] ?: 16000;
@@ -441,90 +524,123 @@ static OSStatus PlayCallback(void *inRefCon,
         return;
     }
 
-    [_audioPlayer releasePlayer];
-    [self bumpSessionGen];
-    _audioPlayer = [[NuiAudioPlayer alloc] init];
-    if (![_audioPlayer createWithSampleRate:sampleRate]) {
-        [_audioPlayer releasePlayer];
-        result([FlutterError errorWithCode:@"TTS_PLAYER_ERROR" message:@"Failed to create audio player" details:nil]);
-        return;
-    }
+    // 立刻回主线程：nui_tts_play 可能在 TtsThreadMgr 上阻塞等待，绝不能占方法通道。
+    __weak NuiTtsHandler *weakSelf = self;
+    dispatch_async(_sdkQueue, ^{
+        NuiTtsHandler *self = weakSelf;
+        if (!self) return;
 
-    [_nuiTts nui_tts_set_param:"font_name" value:[voice UTF8String]];
-    [_nuiTts nui_tts_set_param:"sample_rate" value:[[NSString stringWithFormat:@"%d", sampleRate] UTF8String]];
-    [_nuiTts nui_tts_set_param:"speed_level" value:[[NSString stringWithFormat:@"%f", speed] UTF8String]];
-    [_nuiTts nui_tts_set_param:"volume" value:[[NSString stringWithFormat:@"%f", volume] UTF8String]];
-    // KEY FIX: play_audio=0 means SDK returns PCM data via callback, we handle playback ourselves
-    [_nuiTts nui_tts_set_param:"play_audio" value:"0"];
+        if (!self.initialized) {
+            result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
+            return;
+        }
 
-    int charNum = [_nuiTts nui_tts_get_num_of_chars:[text UTF8String]];
-    [_nuiTts nui_tts_set_param:"tts_version" value:charNum > 300 ? "1" : "0"];
+        // 复用播放器：清缓冲（不停 unit）；仅采样率变化或未创建时才建 AudioUnit。
+        // 不要在此 nui_tts_cancel——CANCEL 回调会再 bumpSessionGen，把本句会话作废。
+        [self bumpSessionGen];
+        [self.audioPlayer prepareForReuse];
+        if (![self.audioPlayer ensureCreatedWithSampleRate:sampleRate]) {
+            [self.audioPlayer releasePlayer];
+            result([FlutterError errorWithCode:@"TTS_PLAYER_ERROR" message:@"Failed to create audio player" details:nil]);
+            return;
+        }
 
-    int ret = [_nuiTts nui_tts_play:"1" taskId:"" text:[text UTF8String]];
-    if (ret == 0) {
-        result(@(YES));
-    } else {
-        // 对齐 Android：SDK 没接下这次合成时立刻收掉空转的播放器
-        [_audioPlayer releasePlayer];
-        result([FlutterError errorWithCode:@"TTS_START_FAILED"
-                                     message:[NSString stringWithFormat:@"startTts returned %d", ret]
-                                     details:nil]);
-    }
+        [self.nuiTts nui_tts_set_param:"font_name" value:[voice UTF8String]];
+        [self.nuiTts nui_tts_set_param:"sample_rate" value:[[NSString stringWithFormat:@"%d", sampleRate] UTF8String]];
+        [self.nuiTts nui_tts_set_param:"speed_level" value:[[NSString stringWithFormat:@"%f", speed] UTF8String]];
+        [self.nuiTts nui_tts_set_param:"volume" value:[[NSString stringWithFormat:@"%f", volume] UTF8String]];
+        [self.nuiTts nui_tts_set_param:"play_audio" value:"0"];
+
+        int charNum = [self.nuiTts nui_tts_get_num_of_chars:[text UTF8String]];
+        [self.nuiTts nui_tts_set_param:"tts_version" value:charNum > 300 ? "1" : "0"];
+
+        int ret = [self.nuiTts nui_tts_play:"1" taskId:"" text:[text UTF8String]];
+        if (ret == 0) {
+            result(@(YES));
+        } else {
+            [self.audioPlayer prepareForReuse];
+            result([FlutterError errorWithCode:@"TTS_START_FAILED"
+                                         message:[NSString stringWithFormat:@"startTts returned %d", ret]
+                                         details:nil]);
+        }
+    });
 }
 
 - (void)handleCancel:(FlutterResult)result {
-    if (!_initialized) {
-        result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
-        return;
-    }
-    [self bumpSessionGen];
-    [_audioPlayer stop];
-    int ret = [_nuiTts nui_tts_cancel:""];
-    if (ret == 0) result(@(YES));
-    else result([FlutterError errorWithCode:@"TTS_CANCEL_FAILED"
-                                     message:[NSString stringWithFormat:@"cancelTts returned %d", ret]
-                                     details:nil]);
+    __weak NuiTtsHandler *weakSelf = self;
+    dispatch_async(_sdkQueue, ^{
+        NuiTtsHandler *self = weakSelf;
+        if (!self) return;
+        if (!self.initialized) {
+            result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
+            return;
+        }
+        [self bumpSessionGen];
+        // 不用 stop()：AudioOutputUnitStop 可能阻塞；清缓冲即可
+        [self.audioPlayer prepareForReuse];
+        int ret = [self.nuiTts nui_tts_cancel:""];
+        if (ret == 0) result(@(YES));
+        else result([FlutterError errorWithCode:@"TTS_CANCEL_FAILED"
+                                         message:[NSString stringWithFormat:@"cancelTts returned %d", ret]
+                                         details:nil]);
+    });
 }
 
 - (void)handlePause:(FlutterResult)result {
-    if (!_initialized) {
-        result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
-        return;
-    }
-    [_audioPlayer pausePlayback];
-    int ret = [_nuiTts nui_tts_pause];
-    if (ret == 0) result(@(YES));
-    else result([FlutterError errorWithCode:@"TTS_PAUSE_FAILED"
-                                     message:[NSString stringWithFormat:@"pauseTts returned %d", ret]
-                                     details:nil]);
+    __weak NuiTtsHandler *weakSelf = self;
+    dispatch_async(_sdkQueue, ^{
+        NuiTtsHandler *self = weakSelf;
+        if (!self) return;
+        if (!self.initialized) {
+            result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
+            return;
+        }
+        [self.audioPlayer pausePlayback];
+        int ret = [self.nuiTts nui_tts_pause];
+        if (ret == 0) result(@(YES));
+        else result([FlutterError errorWithCode:@"TTS_PAUSE_FAILED"
+                                         message:[NSString stringWithFormat:@"pauseTts returned %d", ret]
+                                         details:nil]);
+    });
 }
 
 - (void)handleResume:(FlutterResult)result {
-    if (!_initialized) {
-        result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
-        return;
-    }
-    [_audioPlayer resumePlayback];
-    int ret = [_nuiTts nui_tts_resume];
-    if (ret == 0) result(@(YES));
-    else result([FlutterError errorWithCode:@"TTS_RESUME_FAILED"
-                                     message:[NSString stringWithFormat:@"resumeTts returned %d", ret]
-                                     details:nil]);
+    __weak NuiTtsHandler *weakSelf = self;
+    dispatch_async(_sdkQueue, ^{
+        NuiTtsHandler *self = weakSelf;
+        if (!self) return;
+        if (!self.initialized) {
+            result([FlutterError errorWithCode:@"NOT_INITIALIZED" message:@"TTS not initialized" details:nil]);
+            return;
+        }
+        [self.audioPlayer resumePlayback];
+        int ret = [self.nuiTts nui_tts_resume];
+        if (ret == 0) result(@(YES));
+        else result([FlutterError errorWithCode:@"TTS_RESUME_FAILED"
+                                         message:[NSString stringWithFormat:@"resumeTts returned %d", ret]
+                                         details:nil]);
+    });
 }
 
 - (void)handleRelease:(FlutterResult)result {
-    if (!_initialized) {
-        result(@(YES));
-        return;
-    }
-    [self bumpSessionGen];
-    [_audioPlayer releasePlayer];
-    int ret = [_nuiTts nui_tts_release];
-    _initialized = NO;
-    if (ret == 0) result(@(YES));
-    else result([FlutterError errorWithCode:@"TTS_RELEASE_FAILED"
-                                     message:[NSString stringWithFormat:@"tts_release returned %d", ret]
-                                     details:nil]);
+    __weak NuiTtsHandler *weakSelf = self;
+    dispatch_async(_sdkQueue, ^{
+        NuiTtsHandler *self = weakSelf;
+        if (!self) return;
+        if (!self.initialized) {
+            result(@(YES));
+            return;
+        }
+        [self bumpSessionGen];
+        [self.audioPlayer releasePlayer];
+        [self.audioPlayer deactivateSessionAsync];
+        int ret = [self.nuiTts nui_tts_release];
+        self.initialized = NO;
+        if (ret == 0) result(@(YES));
+        else result([FlutterError errorWithCode:@"TTS_RELEASE_FAILED"
+                                         message:[NSString stringWithFormat:@"tts_release returned %d", ret]
+                                         details:nil]);
+    });
 }
 
 #pragma mark - NeoNuiTtsDelegate
@@ -550,7 +666,8 @@ static OSStatus PlayCallback(void *inRefCon,
         }
         case TTS_EVENT_CANCEL:
             [self bumpSessionGen];
-            [_audioPlayer stop];
+            // 回调线程也可能落到主线程：勿 AudioOutputUnitStop，只清缓冲
+            [_audioPlayer prepareForReuse];
             [self sendEventOnMain:@"ttsCancel" data:nil];
             break;
         case TTS_EVENT_PAUSE:
@@ -564,7 +681,7 @@ static OSStatus PlayCallback(void *inRefCon,
         case TTS_EVENT_ERROR: {
             [self bumpSessionGen];
             const char *errMsg = [_nuiTts nui_tts_get_param:"error_msg"];
-            [_audioPlayer stop];
+            [_audioPlayer prepareForReuse];
             [self sendEventOnMain:@"ttsError" data:@{
                 @"code": @(code),
                 @"message": errMsg ? @(errMsg) : @"TTS error",

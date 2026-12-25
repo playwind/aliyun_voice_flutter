@@ -93,13 +93,16 @@ export class NuiTtsHandler implements NuiTtsSdkListener, IAudioRendererCallback 
       return createError('INVALID_PARAMS', 'text is required');
     }
 
-    // 先作废旧会话的迟到 ttsEnd，再等旧 renderer 排空释放（对齐 Android/iOS）。
+    // 复用 renderer：打断上一句并清缓冲；仅采样率变化或未创建时重建。
     this.sessionGen++;
     this.clearPendingEnd();
-    await this.audioRenderer.waitAndRelease();
     this.audioQueue.clear();
-    this.audioRenderer = new AudioRendererWrapper(this);
-    this.audioRenderer.create(sampleRate);
+    this.finishPadCount = 0;
+    this.audioRenderer.prepareForReuse();
+    const ok = await this.audioRenderer.ensureCreated(sampleRate);
+    if (!ok) {
+      return createError('TTS_PLAYER_ERROR', 'Failed to create audio renderer');
+    }
 
     this.nuiTts.setParamTts('font_name', voice);
     this.nuiTts.setParamTts('encode_type', 'pcm');
@@ -256,7 +259,7 @@ export class NuiTtsHandler implements NuiTtsSdkListener, IAudioRendererCallback 
     this.pendingEndTimer = setTimeout(() => {
       this.pendingEndTimer = -1;
       console.warn('TTS pendingEnd absolute timeout; flushing ttsEnd');
-      // 对齐 Android/iOS：超时也要停轨清 finish，避免后续 waitAndRelease 空等。
+      // 对齐 Android/iOS：超时也要停轨清 finish，避免后续 start 复用时状态脏。
       this.audioRenderer.setFinishSend(false);
       this.audioRenderer.stop();
       this.flushPendingEnd();

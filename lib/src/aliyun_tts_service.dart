@@ -42,8 +42,9 @@ class AliyunTtsService {
 
   /// 开始语音合成
   ///
-  /// 会打断当前正在播放的一句：[start] 先清场再建播放器，所以下一句要在
-  /// 上一句的 `ttsEnd` 之后再 start。
+  /// 会打断当前正在播放的一句：native 侧复用同一播放器，只清缓冲后开新会话
+  /// （仅采样率变化或 [release] 后才重建）。连续播报时，下一句仍应在上一句的
+  /// `ttsEnd` 之后再 start，否则会截断本句尾巴。
   /// [text] 合成文本
   /// [voice] 发音人，默认 xiaoyun，可选值参见 https://help.aliyun.com/document_detail/84435.html
   /// [sampleRate] 采样率，默认 16000

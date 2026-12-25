@@ -71,12 +71,40 @@ export class AudioRendererWrapper {
   /** 异步 create 完成前的挂起开播请求：0=无 1=start(清 finish) 2=resume(保留 finish)。 */
   private pendingStartMode: number = 0;
   private state: audio.AudioState = audio.AudioState.STATE_NEW;
+  private sampleRate: number = 0;
 
   constructor(callback: IAudioRendererCallback) {
     this.callback = callback;
   }
 
+  /**
+   * 新语句开播前清场：停播并清 finish，不销毁 renderer。
+   */
+  prepareForReuse(): void {
+    this.pendingStartMode = 0;
+    this.finishSend = false;
+    try {
+      this.renderer?.stop();
+    } catch (e) {
+      console.error(`AudioRenderer prepareForReuse stop failed: ${e}`);
+    }
+  }
+
+  /**
+   * 同采样率复用；采样率变化或未创建则重建。
+   */
+  async ensureCreated(sampleRate: number): Promise<boolean> {
+    if (this.renderer && this.sampleRate === sampleRate) {
+      return true;
+    }
+    if (this.renderer) {
+      this.release();
+    }
+    return this.create(sampleRate);
+  }
+
   create(sampleRate: number): boolean {
+    this.sampleRate = sampleRate;
     const streamInfo: audio.AudioStreamInfo = {
       samplingRate: sampleRate as audio.AudioSamplingRate,
       channels: audio.AudioChannel.CHANNEL_1,
@@ -165,10 +193,15 @@ export class AudioRendererWrapper {
 
   release() {
     this.pendingStartMode = 0;
+    this.finishSend = false;
+    this.sampleRate = 0;
     this.renderer?.release();
     this.renderer = undefined;
   }
 
+  /**
+   * 最终 teardown：若仍在排空则短等再释放。日常 start 不再走此路径。
+   */
   async waitAndRelease(): Promise<void> {
     if (!this.renderer) {
       return;

@@ -15,29 +15,22 @@ import java.util.concurrent.atomic.AtomicLong
  * PCM 播放器。
  *
  * 设计约束（对齐 iOS / OHOS）：
- * - END：只 [setFinish]，让播放线程排空后自行退出，不在回调里 join。
- *   SDK 的 END 只表示合成结束，播放器里通常还压着未播的 PCM；
- *   [setFinish] 登记的回调在排空、停掉 track **之后**才触发（即真正的
- *   「播完」），下一句 start 才不会截断本句。
- * - CANCEL/ERROR：[release] 同步摘掉当前 track/thread 引用，join/dispose 丢后台，
- *   避免 NUI 回调（常在主线程）上 join 卡死 Flutter UI 1～2s，
- *   且随后 start 可立刻建新 AudioTrack，不会被晚到的 release 误杀。
- * - start 前由 [NativeTtsWrapper] 调用 [prepareForStart] 清场。
+ * - 跨语句复用同一 [AudioTrack]：start 只信号清场，**方法通道绝不 join / stop 轨**；
+ *   pause/flush/stop 与旧线程 join 都在播放线程或 releaseExecutor。
+ * - END：只 [setFinish]，让播放线程排空后自行退出。
+ * - CANCEL/ERROR：[stopAndClear] 信号清场，保留 track。
+ * - teardown：[release] 摘引用，dispose 丢后台。
  */
 class AudioPlayer {
 
     companion object {
         private const val TAG = "AudioPlayer"
         private const val SAMPLE_RATE = 16000
-
-        /** 16-bit 单声道：每帧 2 字节。 */
         private const val BYTES_PER_FRAME = 2
-
-        /** 排空后等播放头追上已写入帧数的上限与轮询间隔。 */
         private const val DRAIN_TIMEOUT_MS = 500L
-        /** pause 期间播放头不动：绝对上限，避免永远等不到 ttsEnd。 */
         private const val DRAIN_PAUSED_TIMEOUT_MS = 30_000L
         private const val DRAIN_POLL_MS = 10L
+        private const val REUSE_JOIN_MS = 1000L
 
         private val releaseExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "aliyun-tts-audio-release").apply { isDaemon = true }
@@ -47,28 +40,49 @@ class AudioPlayer {
     private val generation = AtomicInteger(0)
 
     @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var currentSampleRate: Int = 0
     @Volatile private var isPlaying = false
     @Volatile private var playThread: Thread? = null
+    /** 已被顶掉、尚待新 play 线程 join 的旧播放线程。 */
+    @Volatile private var outgoingPlayThread: Thread? = null
     @Volatile private var finishSending = false
     private val audioQueue = LinkedBlockingQueue<ByteArray>()
 
-    /** 当前会话世代；后台 dispose 只清理匹配世代的资源。 */
     @Volatile private var sessionGen = 0
-
-    /** 本会话 SDK 送来的 PCM 总字节数（诊断用）。 */
     private val receivedCounter = AtomicLong(0)
 
-    /**
-     * END 登记的「播完」回调及其交接状态。[finishLock] 下 [setFinish] 与
-     * 播放线程退出互斥：[loopExited] 为 true 表示没有播放循环会来取回调，
-     * 此时 END 当场回调。保证回调不丢不重。
-     */
     private val finishLock = Any()
     private var drainedCallback: (() -> Unit)? = null
     private var loopExited = true
 
+    fun resetForNextUtterance(sampleRate: Int): Boolean {
+        val track = audioTrack
+        if (track != null && currentSampleRate == sampleRate) {
+            signalStopKeepTrack()
+            Log.i(TAG, "resetForNextUtterance: reuse track sampleRate=$sampleRate")
+            return true
+        }
+        if (track != null) {
+            detachAndDisposeAsync(reason = "resetSampleRateChange")
+        } else {
+            sessionGen = generation.incrementAndGet()
+        }
+        return create(sampleRate)
+    }
+
+    fun stopAndClear() {
+        signalStopKeepTrack()
+        // 后台解开可能堵在 write 上的旧线程，不阻塞方法通道
+        val track = audioTrack
+        releaseExecutor.execute { softResetTrack(track) }
+        Log.i(TAG, "stopAndClear: track kept")
+    }
+
     fun create(sampleRate: Int = SAMPLE_RATE): Boolean {
-        if (audioTrack != null) return true
+        if (audioTrack != null && currentSampleRate == sampleRate) return true
+        if (audioTrack != null) {
+            detachAndDisposeAsync(reason = "createRateMismatch")
+        }
 
         val bufferSize = AudioTrack.getMinBufferSize(
             sampleRate,
@@ -98,11 +112,17 @@ class AudioPlayer {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
+        currentSampleRate = sampleRate
+        Log.i(TAG, "AudioTrack created sampleRate=$sampleRate")
         return true
     }
 
     fun play() {
-        if (isPlaying) return
+        // 方法通道立即返回：join / softReset 放在新播放线程里
+        val previous = playThread ?: outgoingPlayThread
+        outgoingPlayThread = null
+        playThread = null
+
         isPlaying = true
         finishSending = false
         audioQueue.clear()
@@ -115,6 +135,23 @@ class AudioPlayer {
 
         playThread = Thread({
             try {
+                // 串行化：先等旧循环退出，再复位轨，再开写——绝不在主线程做这些
+                if (previous != null && previous.isAlive) {
+                    softResetTrack(audioTrack)
+                    try {
+                        previous.join(REUSE_JOIN_MS)
+                    } catch (_: InterruptedException) {
+                    }
+                    if (previous.isAlive) {
+                        Log.e(TAG, "play: previous playLoop stuck; recreating track off-main")
+                        val rate = if (currentSampleRate > 0) currentSampleRate else SAMPLE_RATE
+                        detachAndDisposeAsync(reason = "stuckPlayLoop")
+                        if (!create(rate) || sessionGen != gen) return@Thread
+                    }
+                } else {
+                    softResetTrack(audioTrack)
+                }
+                if (sessionGen != gen) return@Thread
                 playLoop(gen)
             } finally {
                 markLoopExited(gen)
@@ -132,7 +169,8 @@ class AudioPlayer {
             isPlaying = false
             return
         }
-        Log.i(TAG, "AudioTrack playing gen=$gen")
+        val headBase = unsignedHead(track)
+        Log.i(TAG, "AudioTrack playing gen=$gen headBase=$headBase")
 
         while (sessionGen == gen && (isPlaying || audioQueue.isNotEmpty())) {
             val data = if (finishSending) {
@@ -153,11 +191,9 @@ class AudioPlayer {
             }
         }
 
-        // 会话已被新的 start / cancel / release 顶掉：旧 track 已交给后台释放，
-        // 不能再碰共享状态（否则会把新会话的 isPlaying 清掉）
         if (sessionGen != gen) return
 
-        awaitDrained(track, framesWritten, gen)
+        awaitDrained(track, headBase, framesWritten, gen)
         if (sessionGen != gen) return
         isPlaying = false
         try {
@@ -168,46 +204,61 @@ class AudioPlayer {
         Log.i(TAG, "AudioTrack stopped gen=$gen frames=$framesWritten")
     }
 
-    /**
-     * 等已写入的帧真正播完再停。`stop()` 文档上会排空剩余缓冲，但部分 ROM
-     * 会立刻截断；这里轮询播放头位置。pause 期间播放头不动，等 resume；
-     * 活跃播放超时 [DRAIN_TIMEOUT_MS]，pause 绝对上限 [DRAIN_PAUSED_TIMEOUT_MS]，
-     * 避免永远等不到「播完」回调。
-     */
-    private fun awaitDrained(track: AudioTrack?, framesWritten: Long, gen: Int) {
+    private fun unsignedHead(track: AudioTrack?): Long {
+        if (track == null) return 0L
+        return try {
+            track.playbackHeadPosition.toLong() and 0xffffffffL
+        } catch (_: IllegalStateException) {
+            0L
+        }
+    }
+
+    private fun framesSince(headBase: Long, headNow: Long): Long {
+        return (headNow - headBase) and 0xffffffffL
+    }
+
+    private fun awaitDrained(
+        track: AudioTrack?,
+        headBase: Long,
+        framesWritten: Long,
+        gen: Int
+    ) {
         if (track == null || framesWritten <= 0) return
         val absoluteDeadline = SystemClock.uptimeMillis() + DRAIN_PAUSED_TIMEOUT_MS
         var activeDeadline = SystemClock.uptimeMillis() + DRAIN_TIMEOUT_MS
         try {
             while (sessionGen == gen) {
-                val head = track.playbackHeadPosition.toLong() and 0xffffffffL
-                if (head >= framesWritten) return
+                val head = unsignedHead(track)
+                val played = framesSince(headBase, head)
+                if (played >= framesWritten) return
                 val now = SystemClock.uptimeMillis()
                 val paused = track.playState == AudioTrack.PLAYSTATE_PAUSED
                 if (now >= absoluteDeadline) {
-                    Log.w(TAG, "drain absolute timeout: head=$head frames=$framesWritten paused=$paused")
+                    Log.w(
+                        TAG,
+                        "drain absolute timeout: played=$played frames=$framesWritten " +
+                            "head=$head base=$headBase paused=$paused"
+                    )
                     return
                 }
                 if (paused) {
-                    // pause 期间不消耗活跃超时；resume 后再给一段活跃窗口
                     activeDeadline = now + DRAIN_TIMEOUT_MS
                 } else if (now >= activeDeadline) {
-                    Log.w(TAG, "drain timeout: head=$head frames=$framesWritten")
+                    Log.w(
+                        TAG,
+                        "drain timeout: played=$played frames=$framesWritten " +
+                            "head=$head base=$headBase"
+                    )
                     return
                 }
                 Thread.sleep(DRAIN_POLL_MS)
             }
         } catch (e: IllegalStateException) {
-            // 期间被 cancel/release 顶掉时 track 可能已释放
             Log.w(TAG, "drain poll failed: ${e.message}")
         } catch (_: InterruptedException) {
         }
     }
 
-    /**
-     * 播放循环退出：取走 END 登记的回调并触发（排空之后，即真正的「播完」）。
-     * 被顶掉的旧会话不动当前会话的交接状态，其回调由 [abandonDrained] 清掉。
-     */
     private fun markLoopExited(gen: Int) {
         if (sessionGen != gen) return
         val drained = synchronized(finishLock) {
@@ -217,7 +268,6 @@ class AudioPlayer {
         drained?.invoke()
     }
 
-    /** 会话作废：丢弃 END 登记的回调（迟到的「播完」不再上报）。 */
     private fun abandonDrained() {
         synchronized(finishLock) { drainedCallback = null }
     }
@@ -243,21 +293,14 @@ class AudioPlayer {
         audioQueue.add(data)
     }
 
-    /** 尚未写入 AudioTrack 的 PCM 字节数（诊断：END 时还压着多少没播）。 */
     fun pendingBytes(): Int = audioQueue.sumOf { it.size }
 
     val receivedBytes: Long get() = receivedCounter.get()
 
-    /**
-     * END：排空队列后退出播放循环（对齐 OHOS setFinishSend / iOS drain）。
-     * [onDrained] 在排空、停掉 track **之后**回调（播放线程）——即真正的
-     * 「播完」；播放循环已退出（play/write 失败）则当场回调。
-     */
     fun setFinish(onDrained: (() -> Unit)? = null) {
         val fireNow = synchronized(finishLock) {
             finishSending = true
             if (loopExited) {
-                // 没有播放循环会来取：不留引用，当场回调
                 drainedCallback = null
                 true
             } else {
@@ -268,55 +311,53 @@ class AudioPlayer {
         if (fireNow) onDrained?.invoke()
     }
 
-    /**
-     * start 前清场：同步摘掉旧会话引用，后台 dispose 旧 track。
-     * 调用后 [create] 一定新建 AudioTrack。
-     */
-    fun prepareForStart() {
-        detachAndDisposeAsync(reason = "prepareForStart")
-    }
-
-    /**
-     * CANCEL/ERROR：立即摘引用并返回；join/release 在后台。
-     * 不阻塞 NUI 回调线程 / 主线程。
-     */
     fun release() {
         detachAndDisposeAsync(reason = "release")
     }
 
     /**
-     * 插件整体 teardown：同步释放。
-     * 必须先 disposeTrack 再 join——pause 后 write() 可能堵在满缓冲上，
-     * 先 release track 才能让 write 立刻失败返回，否则主线程 join 白等数秒。
+     * 方法通道上只做信号：推进世代、清队列。不 join、不动 AudioTrack I/O。
      */
-    fun waitAndRelease() {
+    private fun signalStopKeepTrack() {
         isPlaying = false
         finishSending = true
-        val gen = generation.incrementAndGet()
-        sessionGen = gen
+        sessionGen = generation.incrementAndGet()
         val thread = playThread
-        val track = audioTrack
         playThread = null
-        audioTrack = null
+        if (thread != null) {
+            outgoingPlayThread = thread
+        }
         audioQueue.clear()
         abandonDrained()
-        disposeTrack(track)
+    }
+
+    /** 在后台线程调用：解开 write，复位轨供下一句 play()。 */
+    private fun softResetTrack(track: AudioTrack?) {
+        if (track == null) return
         try {
-            thread?.join(3000)
-        } catch (_: InterruptedException) {
+            track.pause()
+        } catch (_: IllegalStateException) {
         }
-        Log.i(TAG, "AudioTrack waitAndRelease done")
+        try {
+            track.flush()
+        } catch (_: IllegalStateException) {
+        }
+        try {
+            track.stop()
+        } catch (_: IllegalStateException) {
+        }
     }
 
     private fun detachAndDisposeAsync(reason: String) {
         isPlaying = false
         finishSending = true
-        val gen = generation.incrementAndGet()
-        sessionGen = gen
-        val thread = playThread
+        sessionGen = generation.incrementAndGet()
+        val thread = playThread ?: outgoingPlayThread
         val track = audioTrack
         playThread = null
+        outgoingPlayThread = null
         audioTrack = null
+        currentSampleRate = 0
         audioQueue.clear()
         abandonDrained()
         if (thread == null && track == null) {
@@ -324,7 +365,6 @@ class AudioPlayer {
             return
         }
         releaseExecutor.execute {
-            // 同 waitAndRelease：先 dispose 解开可能堵在 write 上的播放线程。
             disposeTrack(track)
             try {
                 thread?.join(1000)

@@ -16,9 +16,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * 阿里云 NUI TTS 封装。
  *
  * 播放器生命周期对齐 iOS [NuiTtsHandler] / OHOS [NuiTtsHandler]：
- * - start 前清场再建 AudioTrack；
+ * - start 复用 AudioTrack（[AudioPlayer.resetForNextUtterance]），仅采样率变化才重建；
  * - END 只标记排空，不在回调里 join；
- * - CANCEL/ERROR 异步释放播放器，避免卡主线程。
+ * - CANCEL/ERROR 停播清缓冲，保留 track；teardown 异步 dispose，避免卡主线程。
  *
  * 事件语义：SDK 的 END 只表示合成结束，此时播放器里通常还压着未播的 PCM。
  * 上报给 Flutter 的 `ttsEnd` 统一等播放器排空（真正播完）之后才发，
@@ -69,9 +69,9 @@ class NativeTtsWrapper(
 
     fun startTts(text: String, voice: String, sampleRate: Int, speed: Float, volume: Float): Int {
         sessionGen.incrementAndGet()
-        // 对齐 iOS：每次 start 先清旧播放器再建，避免复用僵死会话。
-        audioPlayer.prepareForStart()
-        if (!audioPlayer.create(sampleRate)) {
+        // 复用 AudioTrack：方法通道只发信号，不 join / 不停轨。
+        // 不要在此 cancelTts——CANCEL 回调会再 bump sessionGen，把本句会话作废。
+        if (!audioPlayer.resetForNextUtterance(sampleRate)) {
             return -1
         }
 
@@ -87,14 +87,16 @@ class NativeTtsWrapper(
 
         val ret = nui.startTts("1", "", text)
         if (ret != 0) {
-            // SDK 没接下这次合成：不会有 END 来收尾，立刻收掉空转的播放线程
-            audioPlayer.release()
+            // SDK 没接下这次合成：停播清缓冲，保留 track 供下一句复用
+            audioPlayer.stopAndClear()
         }
         return ret
     }
 
     fun cancelTts(): Int {
         sessionGen.incrementAndGet()
+        // 对齐 iOS：方法通道 cancel 立刻停播清缓冲，保留 track。
+        audioPlayer.stopAndClear()
         return nui.cancelTts("")
     }
 
@@ -110,8 +112,8 @@ class NativeTtsWrapper(
 
     fun release(): Int {
         sessionGen.incrementAndGet()
-        // 整机释放需等播放线程退出，避免 AudioTrack 泄漏。
-        audioPlayer.waitAndRelease()
+        // 同步摘引用，join/dispose 在后台，避免方法通道主线程 join 卡死。
+        audioPlayer.release()
         val ret = nui.tts_release()
         if (ret == 0) {
             initialized = false
@@ -144,8 +146,8 @@ class NativeTtsWrapper(
             }
             INativeTtsCallback.TtsEvent.TTS_EVENT_CANCEL -> {
                 sessionGen.incrementAndGet()
-                // release() 异步 dispose，回调线程立即返回。
-                audioPlayer.release()
+                // 停播清缓冲，保留 track（对齐 iOS）。
+                audioPlayer.stopAndClear()
                 sendEvent("ttsCancel", null)
             }
             INativeTtsCallback.TtsEvent.TTS_EVENT_PAUSE -> {
@@ -157,7 +159,7 @@ class NativeTtsWrapper(
             INativeTtsCallback.TtsEvent.TTS_EVENT_ERROR -> {
                 sessionGen.incrementAndGet()
                 val errorMsg = nui.getparamTts("error_msg")
-                audioPlayer.release()
+                audioPlayer.stopAndClear()
                 sendEvent("ttsError", Bundle().apply {
                     putInt("code", retCode)
                     putString("message", errorMsg ?: "TTS error")
